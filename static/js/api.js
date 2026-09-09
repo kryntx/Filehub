@@ -61,15 +61,34 @@ export function downloadZipUrl(path) {
     return '/api/download-zip' + q;
 }
 
+/* ---- Shared task center ---- */
+
+export function fetchTasks() {
+    return request('GET', '/api/tasks');
+}
+
+export function fetchUploadOffset(path, taskId) {
+    const q = new URLSearchParams();
+    if (path) q.set('path', path);
+    q.set('taskId', taskId);
+    return request('GET', '/api/upload-offset?' + q.toString());
+}
+
+export function cancelTask(taskId) {
+    return request('POST', `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
+                   { auth: true });
+}
+
+export function deleteTask(taskId) {
+    return request('DELETE', `/api/tasks/${encodeURIComponent(taskId)}`,
+                   { auth: true });
+}
+
+export function startUrlTask(body) {
+    return request('POST', '/api/upload-url', { body, auth: true });
+}
+
 /* ---- Auth-required write operations ---- */
-
-export function uploadFile(formData) {
-    return request('POST', '/api/upload', { body: formData, auth: true, raw: true });
-}
-
-export function uploadFromUrl(url, path) {
-    return request('POST', '/api/upload-url', { body: { url, path }, auth: true });
-}
 
 export function createFolder(path, name) {
     return request('POST', '/api/mkdir', { body: { path, name }, auth: true });

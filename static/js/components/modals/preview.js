@@ -6,7 +6,7 @@ import * as api from '../../api.js';
 import * as toast from '../toast.js';
 import { escapeHtml, enc } from '../../utils.js';
 import { prompt } from './password.js';
-import { createPlayer } from '../player.js?v=8';
+import { createPlayer } from '../player.js?v=9';
 
 let playerInstance = null;
 

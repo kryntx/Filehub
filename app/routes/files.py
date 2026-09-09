@@ -1,17 +1,29 @@
 """Public read-only routes: list, download, preview, download-zip, storage."""
 
-import io
 import json
 import os
+import tempfile
 import time
 import zipfile
 
-from flask import Blueprint, current_app, jsonify, request, send_file
+from flask import Blueprint, after_this_request, current_app, jsonify, request, send_file
+from gevent.threadpool import ThreadPool
 
 from app.errors import BadRequestError, NotFoundError
-from app.utils.filesystem import resolve
+from app.utils.filesystem import disk_free_bytes, fit_check, resolve
 
 bp = Blueprint('files', __name__)
+
+# Hidden/internal entries excluded from listings and zips
+SKIP_NAMES = frozenset({'.chunks', '.filehub_order'})
+
+# Zip assembly runs on a real thread pool: gevent's single OS thread must
+# not be blocked by disk-bound archiving, otherwise every request freezes.
+_ZIP_POOL = ThreadPool(2)
+
+
+def _is_hidden(name: str) -> bool:
+    return name in SKIP_NAMES or name.startswith('.filehub')
 
 TEXT_EXTS: set[str] = {
     '.txt', '.md', '.json', '.js', '.jsx', '.ts', '.tsx',
@@ -37,12 +49,9 @@ def list_files():
     if not os.path.isdir(fp):
         raise BadRequestError('不是目录')
 
-    # 系统内部目录，不对外暴露
-    SKIP_DIRS = {'.chunks'}
-
     items: list[dict] = []
     for f in os.listdir(fp):
-        if f in SKIP_DIRS or f == '.filehub_order':
+        if _is_hidden(f):
             continue
         full = os.path.join(fp, f)
         if not os.path.exists(full):
@@ -87,17 +96,19 @@ def list_files():
 @bp.route('/api/storage')
 def storage_stats():
     base = current_app.config['UPLOAD_DIR']
-    # Walk all files under upload dir and sum sizes
+    # Walk all files under upload dir and sum sizes (skip internal temp files)
     used = 0
-    for dirpath, _dirnames, filenames in os.walk(base):
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if not _is_hidden(d)]
         for f in filenames:
+            if _is_hidden(f):
+                continue
             try:
                 fp = os.path.join(dirpath, f)
                 used += os.path.getsize(fp)
             except OSError:
                 pass
-    # 32 GB quota for uploads
-    total = 32 * 1024 * 1024 * 1024
+    total = current_app.config['STORAGE_QUOTA']
     return jsonify({'used': used, 'total': total, 'percent': round(used / total * 100, 1)})
 
 
@@ -150,14 +161,65 @@ def download_zip():
     if not os.path.isdir(fp):
         raise BadRequestError('不是文件夹')
 
-    buf = io.BytesIO()
     folder_name = os.path.basename(sub) if sub else 'download'
-    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for root, dirs, files in os.walk(fp):
-            for f in files:
-                full = os.path.join(root, f)
-                arcname = os.path.relpath(full, os.path.dirname(fp))
-                zf.write(full, arcname)
-    buf.seek(0)
 
-    return send_file(buf, as_attachment=True, download_name=f'{folder_name}.zip', mimetype='application/zip')
+    # Estimate archive size (STORED ≈ folder bytes) and refuse early if the
+    # disk cannot hold it on top of everything already there.
+    dir_size = 0
+    for root, _dirs, files in os.walk(fp):
+        for f in files:
+            if not _is_hidden(f):
+                try:
+                    dir_size += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    ok, reason = fit_check(os.path.dirname(fp),
+                           current_app.config['STORAGE_QUOTA'],
+                           current_app.config['DISK_SAFE_MARGIN'],
+                           dir_size)
+    if not ok:
+        raise BadRequestError(reason)
+
+    # Assemble the archive on disk (never in memory: folders can be several
+    # GB) inside the thread pool, ZIP_STORED to avoid burning the 2-core CPU
+    # recompressing already-compressed media/archives.
+    tmp = tempfile.NamedTemporaryFile(
+        prefix='filehub_zip_', suffix='.zip', delete=False)
+    tmp_path = tmp.name
+    tmp.close()
+    margin = current_app.config['DISK_SAFE_MARGIN']
+
+    def build_zip() -> None:
+        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_STORED,
+                             allowZip64=True) as zf:
+            parent = os.path.dirname(fp)
+            for root, dirs, files in os.walk(fp):
+                dirs[:] = [d for d in dirs if not _is_hidden(d)]
+                for f in files:
+                    if _is_hidden(f):
+                        continue
+                    if disk_free_bytes(os.path.dirname(tmp_path)) <= margin:
+                        raise RuntimeError('disk full while archiving')
+                    full = os.path.join(root, f)
+                    zf.write(full, os.path.relpath(full, parent))
+
+    try:
+        _ZIP_POOL.spawn(build_zip).get()
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise BadRequestError('打包失败：磁盘空间不足或文件被占用，请稍后重试')
+
+    @after_this_request
+    def _cleanup(resp):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return resp
+
+    return send_file(tmp_path, as_attachment=True,
+                     download_name=f'{folder_name}.zip',
+                     mimetype='application/zip')

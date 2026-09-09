@@ -820,3 +820,24 @@ html.theme-transition::after {
     .preview-footer { flex-direction: column; gap: 8px; align-items: stretch; }
     .preview-footer-left, .preview-footer-right { justify-content: center; }
 }
+
+/* ============ Task Center ============ */
+/* Password prompt must layer above every other modal (upload task center,
+   preview, …) since auth can be requested while another modal is open. */
+#passwordModal.modal-overlay { z-index: 1100; }
+.task-fab-btn { align-items: center; gap: 6px; display: inline-flex; padding: 8px 12px; }
+.task-fab-icon { font-weight: 700; line-height: 1; }
+.task-list { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; min-height: 44px; }
+.task-empty { text-align: center; color: var(--text3); font-size: 13px; padding: 12px 0; border: 1px dashed var(--row-border); border-radius: 8px; }
+.task-item .upload-file-info { align-items: center; }
+.task-icon { font-size: 13px; color: var(--text3); flex-shrink: 0; }
+.task-owner { font-size: 11px; line-height: 1.6; color: var(--text2); background: var(--row-border); padding: 0 6px; border-radius: 8px; flex-shrink: 0; white-space: nowrap; }
+.task-owner.mine { background: rgba(0, 212, 255, .18); color: #00a3c4; }
+.task-meta { font-size: 11px; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-error { font-size: 12px; color: #ff4757; word-break: break-all; }
+.task-item.canceled { opacity: .65; }
+.upload-file-status.canceled { color: var(--text3); }
+.task-item .btn { font-size: 12px; padding: 2px 8px; flex-shrink: 0; }
+@media (max-width: 768px) {
+    .task-fab-btn span.task-fab-icon { display: none; }
+}

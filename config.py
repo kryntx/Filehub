@@ -17,6 +17,10 @@ class Config:
 
     PREVIEW_MAX: int = 1024 * 1024  # 1 MB
     URL_DOWNLOAD_TIMEOUT: int = 300  # seconds
-    URL_DOWNLOAD_MAX_SIZE: int = 1024 * 1024 * 1024  # 1 GB
+    URL_DOWNLOAD_MAX_CONCURRENT: int = 3  # parallel background fetches
+    STORAGE_QUOTA: int = 32 * 1024 * 1024 * 1024  # 32 GB site budget
+    # Never let the OS partition fill up: keep this margin free at all times
+    DISK_SAFE_MARGIN: int = 1024 * 1024 * 1024  # 1 GB
+    # Uploads don't hit a fixed size cap — free disk space is the limit.
     LOG_LEVEL: str = os.environ.get('LOG_LEVEL', 'INFO')
     LOG_FILE: str = os.environ.get('LOG_FILE', '')  # empty = console only

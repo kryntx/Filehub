@@ -83,3 +83,9 @@ def send():
     sender = (request.args.get('clientId') or data.get('sender') or '').strip()
     _broadcast({'type': etype, 'data': payload, 'sender': sender}, exclude=sender)
     return jsonify({'ok': True})
+
+
+# Inject broadcaster into the shared task registry (one-way dependency,
+# app.taskcenter never imports this module).
+from app.taskcenter import set_broadcaster  # noqa: E402
+set_broadcaster(_broadcast)

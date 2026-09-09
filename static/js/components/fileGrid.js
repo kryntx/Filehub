@@ -4,10 +4,9 @@ import State from '../state.js';
 import * as api from '../api.js';
 import * as breadcrumb from './breadcrumb.js';
 import { escapeHtml, formatSize, formatTime, getIcon, isTextFile, enc, dec } from '../utils.js';
-import * as uploadModal from './modals/upload.js';
 import * as renameModal from './modals/rename.js';
 import { prompt } from './modals/password.js';
-import * as previewModal from './modals/preview.js?v=8';
+import * as previewModal from './modals/preview.js?v=9';
 import * as toast from './toast.js';
 import * as realtime from '../realtime.js';
 
@@ -22,6 +21,8 @@ let _dragIdx = -1;
 let _lastMove = { t: 0, idx: -1, side: '' };
 // 远端拖拽会话: { name: 被拖文件名, snapshot: 拖拽开始前的顺序, timer: 空闲/回滚定时器 }
 let _remoteDrag = null;
+// 任务中心事件触发的列表刷新（防抖：一批任务终态只刷一次）
+let _taskRefreshTimer = null;
 
 const REMOTE_IDLE = 5000;   // 无后续 drag 事件视为拖拽中断，还原顺序
 const REMOTE_SETTLE = 1200; // drag.end 后等待 order 广播定稿的窗口
@@ -368,6 +369,19 @@ realtime.on('order', data => {
         _remoteDrag = null;
     }
     applyRemoteOrder(data.order);
+});
+
+/* Shared task center: refresh when transfers touch the folder in view.
+   Only terminal/paused/removed states settle a refresh — running progress
+   updates keep resetting the debounce timer. */
+realtime.on('task', data => {
+    if (!data || typeof data.dir !== 'string') return;
+    if (data.dir !== State.currentPath) return;
+    const settles = data.op === 'removed'
+        || ['done', 'error', 'canceled', 'paused'].includes(data.status);
+    if (!settles) return;
+    clearTimeout(_taskRefreshTimer);
+    _taskRefreshTimer = setTimeout(() => refresh(), 1500);
 });
 
 function sendDragMove(idx, side) {
