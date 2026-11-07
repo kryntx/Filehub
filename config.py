@@ -13,7 +13,7 @@ class Config:
 
     # Auth hardening: per-IP failed attempts before temporary lockout
     AUTH_MAX_ATTEMPTS: int = 5
-    AUTH_LOCKOUT_SECONDS: int = 15 * 60
+    AUTH_LOCKOUT_SECONDS: int = 30
 
     PREVIEW_MAX: int = 1024 * 1024  # 1 MB
     URL_DOWNLOAD_TIMEOUT: int = 300  # seconds

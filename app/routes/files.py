@@ -1,25 +1,34 @@
 """Public read-only routes: list, download, preview, download-zip, storage."""
 
 import json
+import mimetypes
 import os
-import tempfile
+import queue as _queue
+import re
+import threading
 import time
+import urllib.parse
 import zipfile
 
-from flask import Blueprint, after_this_request, current_app, jsonify, request, send_file
-from gevent.threadpool import ThreadPool
+from flask import Blueprint, Response, current_app, jsonify, request
 
 from app.errors import BadRequestError, NotFoundError
-from app.utils.filesystem import disk_free_bytes, fit_check, resolve
+from app.utils.filesystem import disk_free_bytes, quota_used, resolve
 
 bp = Blueprint('files', __name__)
 
 # Hidden/internal entries excluded from listings and zips
 SKIP_NAMES = frozenset({'.chunks', '.filehub_order'})
 
-# Zip assembly runs on a real thread pool: gevent's single OS thread must
-# not be blocked by disk-bound archiving, otherwise every request freezes.
-_ZIP_POOL = ThreadPool(2)
+# Downloads stream in large chunks: yields go straight to the socket, so a
+# big read quantum keeps syscall/Python overhead negligible.
+DOWNLOAD_CHUNK = 512 * 1024
+ZIP_CHUNK = 512 * 1024
+
+# Each folder download owns one archive thread for its whole duration
+# (slow links can hold one for hours), so cap concurrent workers; excess
+# requests wait in gevent instead of piling up native threads.
+_ZIP_SLOTS = threading.BoundedSemaphore(8)
 
 
 def _is_hidden(name: str) -> bool:
@@ -96,20 +105,53 @@ def list_files():
 @bp.route('/api/storage')
 def storage_stats():
     base = current_app.config['UPLOAD_DIR']
-    # Walk all files under upload dir and sum sizes (skip internal temp files)
-    used = 0
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if not _is_hidden(d)]
-        for f in filenames:
-            if _is_hidden(f):
-                continue
-            try:
-                fp = os.path.join(dirpath, f)
-                used += os.path.getsize(fp)
-            except OSError:
-                pass
+    used = quota_used(base)
     total = current_app.config['STORAGE_QUOTA']
-    return jsonify({'used': used, 'total': total, 'percent': round(used / total * 100, 1)})
+    # Real upload headroom = whatever the upload gate itself would accept:
+    # min(site quota left, free OS disk minus the safety margin).
+    avail_quota = max(total - used, 0)
+    avail_disk = max(disk_free_bytes(base)
+                     - current_app.config['DISK_SAFE_MARGIN'], 0)
+    return jsonify({'used': used, 'total': total,
+                    'percent': round(used / total * 100, 1),
+                    'available': min(avail_quota, avail_disk)})
+
+
+def _attachment_header(filename: str) -> str:
+    """Content-Disposition with an ASCII fallback plus RFC 5987 UTF-8 name."""
+    ascii_name = re.sub(r'["\\]', '_',
+                        filename.encode('ascii', 'ignore').decode()).strip(' .') or 'download'
+    quoted = urllib.parse.quote(filename)
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quoted}"
+
+
+def _range_bounds(header: str | None, size: int):
+    """Parse a single-range Range header.
+
+    Returns (start, end) inclusive, 'unsat' for an unsatisfiable range, or
+    None when the request is not a simple single range (serve 200 full).
+    """
+    if not header or size <= 0:
+        return None
+    if ',' in header:  # multi-range: fall back to the full body
+        return None
+    m = re.fullmatch(r'\s*bytes=(\d*)-(\d*)\s*', header)
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s:
+        # Suffix range: last N bytes
+        n = int(end_s)
+        if n <= 0:
+            return 'unsat'
+        return (max(size - n, 0), size - 1)
+    start = int(start_s)
+    if start >= size:
+        return 'unsat'
+    end = size - 1 if not end_s else min(int(end_s), size - 1)
+    if end < start:
+        return 'unsat'
+    return (start, end)
 
 
 @bp.route('/download/<path:filename>')
@@ -122,7 +164,39 @@ def download(filename):
     target = os.path.join(fp, safe)
     if not os.path.exists(target) or not os.path.isfile(target):
         raise NotFoundError('文件不存在')
-    return send_file(target, as_attachment=True, download_name=safe)
+
+    size = os.path.getsize(target)
+    status = 200
+    start, end = 0, size - 1
+    headers = {'Accept-Ranges': 'bytes'}
+    if size > 0:
+        rng = _range_bounds(request.headers.get('Range'), size)
+        if rng == 'unsat':
+            return Response('', status=416,
+                            headers={**headers,
+                                     'Content-Range': f'bytes */{size}'})
+        if rng is not None:
+            start, end = rng
+            status = 206
+            headers['Content-Range'] = f'bytes {start}-{end}/{size}'
+    length = end - start + 1
+    headers['Content-Length'] = str(length)
+    headers['Content-Disposition'] = _attachment_header(safe)
+    ctype = mimetypes.guess_type(safe)[0] or 'application/octet-stream'
+
+    def gen():
+        with open(target, 'rb') as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(DOWNLOAD_CHUNK, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return Response(gen(), status=status, mimetype=ctype,
+                    headers=headers, direct_passthrough=True)
 
 
 @bp.route('/api/preview/<path:filename>')
@@ -151,6 +225,81 @@ def preview(filename):
     return jsonify({'content': content, 'truncated': truncated, 'size': stat.st_size})
 
 
+class _ZipSink:
+    """File-like target for zipfile that forwards bytes in fixed-size
+    chunks to a bounded queue, which the WSGI greenlet drains and sends.
+    Never buffers an entire archive in memory."""
+
+    def __init__(self, q: _queue.Queue, abort: threading.Event):
+        self._q = q
+        self._abort = abort
+        self._buf = bytearray()
+
+    def _drain(self) -> None:
+        if not self._buf:
+            return
+        chunk = bytes(self._buf)
+        self._buf.clear()
+        while True:
+            if self._abort.is_set():
+                raise RuntimeError('download aborted')
+            try:
+                self._q.put(chunk, timeout=0.5)
+                return
+            except _queue.Full:
+                continue
+
+    def write(self, data) -> int:
+        self._buf += data
+        if len(self._buf) >= ZIP_CHUNK:
+            self._drain()
+        return len(data)
+
+    def flush(self) -> None:
+        self._drain()
+
+
+def _zip_entry_info(arcname: str, full: str) -> zipfile.ZipInfo:
+    zi = zipfile.ZipInfo(arcname)
+    try:
+        st = os.stat(full)
+        zi.date_time = time.localtime(st.st_mtime)[:6]
+        # zipfile decides ZIP64 (which cannot be fixed up later on a
+        # non-seekable stream) from the declared size at entry open time.
+        zi.file_size = st.st_size
+    except OSError:
+        pass
+    return zi
+
+
+def _zip_worker(q: _queue.Queue, abort: threading.Event,
+                entries: list[tuple[str, str]]) -> None:
+    """Build the archive on a real thread (blocking disk reads + CRC must
+    not stall gevent's hub); the sink hands finished chunks to the queue."""
+    try:
+        sink = _ZipSink(q, abort)
+        with zipfile.ZipFile(sink, 'w', zipfile.ZIP_STORED,
+                             allowZip64=True) as zf:
+            for full, arcname in entries:
+                if abort.is_set():
+                    return
+                if not os.path.isfile(full):
+                    continue
+                with open(full, 'rb') as src, \
+                        zf.open(_zip_entry_info(arcname, full), 'w') as dst:
+                    while True:
+                        chunk = src.read(ZIP_CHUNK)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+        q.put(None)
+    except BaseException as e:  # noqa: BLE001 - forwarded to the response
+        try:
+            q.put(e)
+        except _queue.Full:
+            pass
+
+
 @bp.route('/api/download-zip')
 def download_zip():
     sub = (request.args.get('path') or '').strip()
@@ -163,63 +312,47 @@ def download_zip():
 
     folder_name = os.path.basename(sub) if sub else 'download'
 
-    # Estimate archive size (STORED ≈ folder bytes) and refuse early if the
-    # disk cannot hold it on top of everything already there.
-    dir_size = 0
-    for root, _dirs, files in os.walk(fp):
+    # Snapshot the file list first (traversal errors then surface before any
+    # byte is streamed); archive contents stream out of a worker thread, so
+    # no temp file and no extra disk space are needed.
+    entries: list[tuple[str, str]] = []
+    parent = os.path.dirname(fp)
+    for root, dirs, files in os.walk(fp):
+        dirs[:] = [d for d in dirs if not _is_hidden(d)]
         for f in files:
-            if not _is_hidden(f):
-                try:
-                    dir_size += os.path.getsize(os.path.join(root, f))
-                except OSError:
+            if _is_hidden(f):
+                continue
+            full = os.path.join(root, f)
+            entries.append((full, os.path.relpath(full, parent)))
+
+    q: _queue.Queue = _queue.Queue(maxsize=16)
+    abort = threading.Event()
+    _ZIP_SLOTS.acquire()
+    t = threading.Thread(target=_zip_worker, args=(q, abort, entries),
+                         daemon=True)
+    t.start()
+
+    def stream():
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            # Client gone or stream done: stop the worker and unblock it in
+            # case it is stuck putting into the full queue, then free its
+            # worker slot for the next queued archive.
+            abort.set()
+            try:
+                while q.get_nowait() is not None:
                     pass
-    ok, reason = fit_check(os.path.dirname(fp),
-                           current_app.config['STORAGE_QUOTA'],
-                           current_app.config['DISK_SAFE_MARGIN'],
-                           dir_size)
-    if not ok:
-        raise BadRequestError(reason)
+            except _queue.Empty:
+                pass
+            _ZIP_SLOTS.release()
 
-    # Assemble the archive on disk (never in memory: folders can be several
-    # GB) inside the thread pool, ZIP_STORED to avoid burning the 2-core CPU
-    # recompressing already-compressed media/archives.
-    tmp = tempfile.NamedTemporaryFile(
-        prefix='filehub_zip_', suffix='.zip', delete=False)
-    tmp_path = tmp.name
-    tmp.close()
-    margin = current_app.config['DISK_SAFE_MARGIN']
-
-    def build_zip() -> None:
-        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_STORED,
-                             allowZip64=True) as zf:
-            parent = os.path.dirname(fp)
-            for root, dirs, files in os.walk(fp):
-                dirs[:] = [d for d in dirs if not _is_hidden(d)]
-                for f in files:
-                    if _is_hidden(f):
-                        continue
-                    if disk_free_bytes(os.path.dirname(tmp_path)) <= margin:
-                        raise RuntimeError('disk full while archiving')
-                    full = os.path.join(root, f)
-                    zf.write(full, os.path.relpath(full, parent))
-
-    try:
-        _ZIP_POOL.spawn(build_zip).get()
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise BadRequestError('打包失败：磁盘空间不足或文件被占用，请稍后重试')
-
-    @after_this_request
-    def _cleanup(resp):
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        return resp
-
-    return send_file(tmp_path, as_attachment=True,
-                     download_name=f'{folder_name}.zip',
-                     mimetype='application/zip')
+    return Response(stream(), mimetype='application/zip', headers={
+        'Content-Disposition': _attachment_header(folder_name + '.zip'),
+    })

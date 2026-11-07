@@ -121,9 +121,14 @@ def upload():
     total = int(size_hdr) if size_hdr.isdigit() else 0
 
     # Pre-flight: free disk space (not a fixed size cap) decides whether a
-    # declared-size upload may start at all.
+    # declared-size upload may start at all. Resumed transfers already hold
+    # `offset` bytes in the temp file, so only the remainder must still fit
+    # on disk; the quota still accounts for the file's full final size.
     if total:
-        ok, reason = fit_check(base, quota, margin, total)
+        resumed = 0
+        if offset > 0 and task_id and os.path.exists(temp_path(fp, task_id)):
+            resumed = offset
+        ok, reason = fit_check(base, quota, margin, total, resumed=resumed)
         if not ok:
             raise BadRequestError(reason)
 

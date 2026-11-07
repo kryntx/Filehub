@@ -71,7 +71,7 @@ export function fetchUploadOffset(path, taskId) {
     const q = new URLSearchParams();
     if (path) q.set('path', path);
     q.set('taskId', taskId);
-    return request('GET', '/api/upload-offset?' + q.toString());
+    return request('GET', '/api/upload-offset?' + q.toString(), { auth: true });
 }
 
 export function cancelTask(taskId) {

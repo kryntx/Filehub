@@ -841,3 +841,5 @@ html.theme-transition::after {
 @media (max-width: 768px) {
     .task-fab-btn span.task-fab-icon { display: none; }
 }
+/* Transfer speed text (running tasks): keep the row tidy on narrow modals */
+.task-item .upload-file-status { max-width: 52%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

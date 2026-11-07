@@ -16,7 +16,7 @@ cd /home/admin/Code/web && python3 server.py
   - `PASSWORD_HASH`：直接指定哈希串
   - `UPLOAD_PASSWORD`：指定明文密码（启动时哈希一次，不落盘）
 - 校验使用恒定时间比较（`hmac.compare_digest`），防时序攻击
-- 防爆破：同一 IP 连续输错 5 次锁定 15 分钟（内存限流器，重启后清零）
+- 防爆破：同一 IP 连续输错 5 次锁定 30 秒（内存限流器，重启后清零）
 - 密码弹框即时校验：输入后点击确认立即调用 `/api/verify-password`，错误当场提示且不关闭弹框，输错同样计入限流
 - 所有写操作（上传、新建文件夹/文件、重命名、删除、编辑保存、URL下载）都需要在 HTTP Header 中传 `x-upload-password`
 - 前端输入密码后写入 Cookie（当日过期，HTTPS 下附加 `Secure` 标记），后续操作自动附带

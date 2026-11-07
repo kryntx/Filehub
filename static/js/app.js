@@ -67,9 +67,14 @@ fileGrid.refresh();
 /* ---- Storage indicator ---- */
 (async () => {
     try {
-        const { used, total, percent } = await fetchStorageStats();
+        const { used, total, percent, available } = await fetchStorageStats();
         document.getElementById('storageFill').style.width = Math.min(percent, 100) + '%';
-        document.getElementById('storageText').textContent = formatSize(used) + ' / ' + formatSize(total);
+        const storageText = document.getElementById('storageText');
+        // Show the number the upload gate actually enforces — min(quota
+        // left, free OS disk minus the safety margin) — not just the quota.
+        const avail = Math.max(0, typeof available === 'number' ? available : total - used);
+        storageText.textContent = '可用 ' + formatSize(avail);
+        storageText.title = `已用 ${formatSize(used)} / 配额 ${formatSize(total)}（实际可上传 ${formatSize(avail)}）`;
     } catch {
         document.getElementById('storageText').textContent = '-- / --';
     }

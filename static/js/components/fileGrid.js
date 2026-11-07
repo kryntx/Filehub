@@ -27,6 +27,13 @@ let _taskRefreshTimer = null;
 const REMOTE_IDLE = 5000;   // 无后续 drag 事件视为拖拽中断，还原顺序
 const REMOTE_SETTLE = 1200; // drag.end 后等待 order 广播定稿的窗口
 
+// 触屏设备用下面的自定义长按拖拽：保留原生 draggable 会让浏览器在长按
+// 滚动时启动原生拖拽（幽灵卡片 + .dragging 动画），与手势冲突。
+const COARSE_POINTER = window.matchMedia('(pointer: coarse)').matches;
+const DRAGGABLE_ATTR = COARSE_POINTER ? 'false' : 'true';
+const LONG_PRESS_MS = 400;
+const MOVE_CANCEL_PX = 10;  // 长按触发前移动超过该距离视为滚动
+
 /** Save current file order to server. */
 function saveOrder() {
     const order = cachedFiles.map(f => f.name);
@@ -87,7 +94,7 @@ function renderGrid(files) {
                <button class="btn btn-danger btn-sm" data-act="deleteFile" data-name="${en}">删除</button>
                <button class="btn btn-secondary btn-sm" data-act="rename" data-name="${en}">重命名</button>`;
 
-        return `<div class="file-card ${isDir ? 'card-dir' : ''}" draggable="true" data-drag-index="${i}">
+        return `<div class="file-card ${isDir ? 'card-dir' : ''}" draggable="${DRAGGABLE_ATTR}" data-drag-index="${i}">
             <div class="card-body" ${isDir ? 'data-dir="' + en + '"' : 'data-file="' + en + '"'}>
                 <div class="file-icon">${icon}</div>
                 <div class="file-name" title="${name}">${name}</div>
@@ -125,7 +132,7 @@ function renderList(files) {
                <button class="dropdown-item dropdown-danger" data-act="deleteFile" data-name="${en}">删除</button>
                <button class="dropdown-item" data-act="rename" data-name="${en}">重命名</button>`;
 
-        html += `<tr draggable="true" data-drag-index="${i}">
+        html += `<tr draggable="${DRAGGABLE_ATTR}" data-drag-index="${i}">
             <td class="col-icon" ${!isDir ? 'data-file="' + en + '"' : ''}>${icon}</td>
             <td class="col-name"><span class="list-name" ${isDir ? 'data-dir="' + en + '"' : 'data-file="' + en + '"'}><span class="scroll-inner">${name}</span></span></td>
             <td class="col-size">${size}</td>
@@ -410,6 +417,7 @@ function markDragTarget(el, clientY) {
 gridEl.addEventListener('dragstart', e => {
     const el = e.target.closest('[data-drag-index]');
     if (!el) return;
+    if (COARSE_POINTER) { e.preventDefault(); return; }  // 触屏走自定义长按拖拽
     _dragIdx = parseInt(el.dataset.dragIndex);
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', '');
@@ -479,8 +487,12 @@ gridEl.addEventListener('dragend', e => {
 let _touchState = null;
 
 gridEl.addEventListener('touchstart', e => {
+    if (_touchState && _touchState.active) return;  // 拖动进行中，忽略额外手指
     const el = e.target.closest('[data-drag-index]');
     if (!el || e.target.closest('.file-actions, .btn, .dropdown-container, thead, .dropdown-menu')) return;
+    if (_touchState) clearTimeout(_touchState.timer);  // 覆盖上一次未触发的长按
+    _touchState = null;
+    if (e.touches.length > 1) return;
     const touch = e.touches[0];
     _touchState = {
         idx: parseInt(el.dataset.dragIndex),
@@ -498,14 +510,23 @@ gridEl.addEventListener('touchstart', e => {
             _touchState.clone = clone;
             _touchState.active = true;
             realtime.send('drag.start', { path: State.currentPath, idx: _touchState.idx, name: cachedFiles[_touchState.idx] ? cachedFiles[_touchState.idx].name : '' });
-        }, 400)
+        }, LONG_PRESS_MS)
     };
 }, { passive: true });
 
 gridEl.addEventListener('touchmove', e => {
-    if (!_touchState || !_touchState.active) return;
-    e.preventDefault();
+    if (!_touchState) return;
     const touch = e.touches[0];
+    if (!_touchState.active) {
+        // 长按尚未触发：手指已移动说明用户在滑动列表，取消拖拽
+        if (Math.hypot(touch.clientX - _touchState.startX,
+                       touch.clientY - _touchState.startY) > MOVE_CANCEL_PX) {
+            clearTimeout(_touchState.timer);
+            _touchState = null;
+        }
+        return;
+    }
+    e.preventDefault();
     _touchState.clone.style.left = (touch.clientX - _touchState.clone.offsetWidth / 2) + 'px';
     _touchState.clone.style.top = (touch.clientY - _touchState.clone.offsetHeight / 2) + 'px';
     gridEl.querySelectorAll('.drag-over, .drag-over-before, .drag-over-after').forEach(el => {

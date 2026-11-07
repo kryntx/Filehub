@@ -36,7 +36,48 @@ function makeTask(partial) {
         url: null,
         // local-only fields
         mine: false, fileRef: null, offset: 0, serverName: '', xhr: null,
+        speed: 0, _lastDone: null, _lastT: 0,
     }, partial);
+}
+
+/* ---- Speed / ETA estimation ----
+   Local uploads are measured from XHR progress events (fine-grained);
+   everything else (URL downloads, other people's uploads) is measured
+   from throttled SSE progress updates. Monotonic `done` + wall clock
+   deltas feed a small EMA so the number stays readable. */
+
+function measureSpeed(t) {
+    const now = performance.now();
+    const dt = now - t._lastT;
+    if (t._lastDone != null && dt > 150) {
+        const instant = (t.done - t._lastDone) * 1000 / dt;
+        if (instant >= 0) {
+            t.speed = t.speed > 0 ? t.speed * 0.5 + instant * 0.5 : instant;
+        }
+    }
+    t._lastDone = t.done;
+    t._lastT = now;
+}
+
+function resetSpeed(t) {
+    t.speed = 0;
+    t._lastDone = null;
+    t._lastT = 0;
+}
+
+function formatSpeed(bps) {
+    if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).toFixed(1) + ' MB/s';
+    if (bps >= 1024) return Math.round(bps / 1024) + ' KB/s';
+    return Math.round(bps) + ' B/s';
+}
+
+function formatEta(seconds) {
+    if (seconds < 60) return Math.max(1, Math.round(seconds)) + '秒';
+    const m = Math.floor(seconds / 60);
+    const s = Math.round(seconds % 60);
+    if (m < 60) return s > 0 ? m + '分' + s + '秒' : m + '分';
+    const h = Math.floor(m / 60);
+    return h + '小时' + (m % 60) + '分';
 }
 
 function upsert(partial) {
@@ -116,6 +157,12 @@ function mergeServer(d, silent) {
     });
     if (d.done != null) t.done = Math.max(t.done || 0, d.done);
     t.mine = t.creatorId === clientId;
+    // Speed for server-driven tasks (URL downloads, remote uploads); local
+    // uploads with a live XHR are measured from their own progress events.
+    if (d.done != null && !(t.kind === 'upload' && t.mine && t.xhr)
+        && t.status === 'running') {
+        measureSpeed(t);
+    }
     if (!silent && oldStatus && oldStatus !== t.status && !isActive(t)) {
         queueTerminalToast(t, oldStatus);
     }
@@ -180,6 +227,7 @@ function startXhr(t) {
     t.status = 'running';
     t.error = null;
     t.xhr = null;
+    resetSpeed(t);
     const xhr = new XMLHttpRequest();
     t.xhr = xhr;
     xhr.timeout = 3600000; // 1h: large files on slow links
@@ -200,6 +248,7 @@ function startXhr(t) {
     xhr.upload.onprogress = e => {
         if (!e.lengthComputable) return;
         t.done = Math.min(t.total, t.offset + e.loaded);
+        measureSpeed(t);
         render();
     };
 
@@ -361,6 +410,10 @@ export async function resumeTask(id) {
         toast.show('页面已刷新，请重新拖入同名文件自动续传', 'warning');
         return;
     }
+    if (!State.password) {
+        await prompt('继续上传', '请输入上传密码以继续');
+        if (!State.password) return;
+    }
     t.status = 'pending';
     t.error = null;
     render();
@@ -432,12 +485,22 @@ function statusText(t) {
     switch (t.status) {
         case 'pending': return '排队中';
         case 'running': return '传输中';
-        case 'paused': return t.error ? '已暂停' : '已暂停';
+        case 'paused': return '已暂停';
         case 'done': return '已完成';
         case 'error': return '失败';
         case 'canceled': return '已取消';
         default: return '';
     }
+}
+
+function runningText(t) {
+    let s = '传输中';
+    if (t.speed > 0) s += ' · ' + formatSpeed(t.speed);
+    if (t.speed > 2048 && t.total > t.done) {
+        const eta = (t.total - t.done) / t.speed;
+        if (eta >= 3) s += ' · 剩' + formatEta(eta);
+    }
+    return s;
 }
 
 function sizeText(t) {
@@ -481,6 +544,7 @@ function taskHtml(t) {
     const icon = t.kind === 'url' ? '⤓' : '↥';
     const err = t.error
         ? `<div class="task-error">${escapeHtml(t.error)}</div>` : '';
+    const statusShown = t.status === 'running' ? runningText(t) : statusText(t);
 
     return `
     <div class="upload-file-item task-item ${cls}" data-id="${t.id}">
@@ -498,7 +562,7 @@ function taskHtml(t) {
             <div class="upload-file-progress">
                 <div class="progress-bar"><div class="progress-fill" style="width:${prog}%"></div></div>
             </div>
-            <span class="upload-file-status ${cls}">${statusText(t)}</span>
+            <span class="upload-file-status ${cls}">${statusShown}</span>
             ${showPause ? '<button class="btn btn-secondary btn-sm task-pause">暂停</button>' : ''}
             ${showResume ? '<button class="btn btn-primary btn-sm task-resume">继续</button>' : ''}
         </div>
